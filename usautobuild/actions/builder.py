@@ -11,6 +11,7 @@ import humanize
 from usautobuild.config import Config
 from usautobuild.exceptions import (
     BuildFailedError,
+    GoodFilesError,
     InvalidProjectPathError,
     MissingLicenseFileError
 )
@@ -104,6 +105,20 @@ class Builder:
                 self.config.forkname, "StandaloneLinux64", self.config.build_number
             )
             json.dump(p_config_json, f, indent=4)
+
+    def set_good_file_version(self, version: str) -> None:
+        for target in self.config.target_platforms:
+            build_infos = list((self.config.output_dir / target).rglob("StreamingAssets/Config/buildinfo.json"))
+            if not build_infos:
+                raise GoodFilesError(f"No buildinfo.json found in the {target} build")
+
+            for build_info in build_infos:
+                with build_info.open("r") as f:
+                    content = json.load(f)
+                content["GoodFileVersion"] = version
+                with build_info.open("w") as f:
+                    json.dump(content, f)
+                log.info("Set GoodFileVersion %s in %s", version, build_info)
 
     def set_addressables_mode(self) -> None:
         log.debug("Changing addressable mode from GameData.prefab...")

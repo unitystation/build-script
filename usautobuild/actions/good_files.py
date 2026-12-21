@@ -1,4 +1,3 @@
-import json
 import shutil
 from logging import getLogger
 from pathlib import Path
@@ -7,12 +6,9 @@ import os
 
 import requests
 
-from usautobuild.config import Config
-from usautobuild.exceptions import (
-    BuildFailedError,
-    InvalidProjectPathError,
-    MissingLicenseFileError,
-)
+from usautobuild.actions.core_module_patch import patch_unity_event_static_binding
+from usautobuild.actions.good_files_manifest import build_manifest
+from usautobuild.exceptions import GoodFilesError
 
 log = getLogger("usautobuild")
 
@@ -28,13 +24,11 @@ class GoodFiles:
             response.raise_for_status()
             return response.json()
         except (requests.exceptions.RequestException, ValueError) as exc:
-            raise BuildFailedError(f"Failed to load managed files from codescan: {exc}") from exc
+            raise GoodFilesError(f"Failed to load managed files from codescan: {exc}") from exc
 
     def make_good_files_build(self) -> None:
         good_files_dir = Path(self.config.output_dir) / "good_files"
         good_files_dir.mkdir(parents=True, exist_ok=True)
-        # Check if bundledDLL/version.txt exists and verify the version
-        self.check_version()
         for target in self.config.target_platforms:
             if target == "linuxserver":
                 log.debug("Skipping %s", target)
@@ -51,18 +45,7 @@ class GoodFiles:
                 shutil.copytree(target_path, destination, dirs_exist_ok=True)
                 self.prepare_target(target, destination)
             else:
-                raise BuildFailedError(f"Target path {target_path} does not exist or is not a directory")
-
-    def check_version(self):
-        version_file = Path.cwd() / "bundledDLL" / "version.json"
-        if version_file.exists():
-            with version_file.open('r') as file:
-                version_info = json.load(file)
-                version = version_info.get("Version")
-                if version != self.config.unity_version:
-                    raise BuildFailedError(f"Version mismatch: Expected {self.config.unity_version}, but found {version}")
-        else:
-            raise BuildFailedError("bundledDLL/version.txt not found")
+                raise GoodFilesError(f"Target path {target_path} does not exist or is not a directory")
 
     def prepare_target(self, target: str, path: Path):
         if target == "StandaloneWindows64":
@@ -77,7 +60,7 @@ class GoodFiles:
     def prepare_windows(self, path):
         managed_dir = path / "Unitystation_Data" / "Managed"
         self.clean_managed(managed_dir)
-        self.copy_bundled_dlls("StandaloneWindows64", managed_dir)
+        self.patch_core_module(managed_dir)
         shutil.rmtree(path / "Unitystation_Data" / "Resources", ignore_errors=True)
         shutil.rmtree(path / "Unitystation_Data" / "StreamingAssets", ignore_errors=True)
         self.clean_files_in_directory(path / "Unitystation_Data")
@@ -85,7 +68,7 @@ class GoodFiles:
     def prepare_linux(self, path):
         managed_dir = path / "Unitystation_Data" / "Managed"
         self.clean_managed(managed_dir)
-        self.copy_bundled_dlls("StandaloneLinux64", managed_dir)
+        self.patch_core_module(managed_dir)
         shutil.rmtree(path / "Unitystation_Data" / "Resources", ignore_errors=True)
         shutil.rmtree(path / "Unitystation_Data" / "StreamingAssets", ignore_errors=True)
         self.clean_files_in_directory(path / "Unitystation_Data")
@@ -93,18 +76,24 @@ class GoodFiles:
     def prepare_mac(self, path):
         managed_dir = path / "Unitystation.app" / "Contents" / "Resources" / "Data" / "Managed"
         self.clean_managed(managed_dir)
-        self.copy_bundled_dlls("StandaloneOSX", managed_dir)
+        self.patch_core_module(managed_dir)
         shutil.rmtree(path / "Unitystation.app" / "Contents" / "Resources" / "Data" / "StreamingAssets", ignore_errors=True)
         self.clean_files_in_directory(path / "Unitystation.app" / "Contents" / "Resources" / "Data")
 
-    def copy_bundled_dlls(self, target, managed_dir):
-        bundled_dll_dir = Path.cwd() / "bundledDLL" / target
-        if bundled_dll_dir.exists():
-            for dll_path in bundled_dll_dir.iterdir():
-                if dll_path.is_file():
-                    shutil.copy2(dll_path, managed_dir / dll_path.name)
-        else:
-            log.warning("Bundled DLL directory does not exist: %s", bundled_dll_dir)
+    def patch_core_module(self, managed_dir: Path) -> None:
+        core_module = managed_dir / "UnityEngine.CoreModule.dll"
+        if not core_module.is_file():
+            raise GoodFilesError(f"{core_module} not found")
+        patch_unity_event_static_binding(core_module)
+
+    def get_file_hashes(self) -> dict[str, dict[str, str]]:
+        good_files_dir = Path(self.config.output_dir) / "good_files"
+        file_hashes = {}
+        for target in self.config.target_platforms:
+            if target == "linuxserver":
+                continue
+            file_hashes[target] = build_manifest(good_files_dir / target)
+        return file_hashes
 
     def clean_managed(self, managed_dir):
         for file in os.listdir(managed_dir):
