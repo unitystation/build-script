@@ -25,3 +25,6 @@ class BuildFailedError(BaseError):
 class MissingLicenseFileError(BaseError):
     def __init__(self, path: Path) -> None:
         super().__init__(f"License file couldn't be found in set directory {path}")
+
+
+class GoodFilesError(BaseError): ...

@@ -57,12 +57,11 @@ def _real_main(config: Config) -> None:
 
     builder.start_building()
 
-    if (config.do_good_files):
-        tag = gitter.get_Good_file_tag().replace("good-file-", "")
-        if not uploader.check_good_file_version_folder_exists(tag):
-            do_good_files.make_good_files_build()
-            uploader.zip_and_upload_good_files(tag)
-    
+    if config.do_good_files:
+        do_good_files.make_good_files_build()
+        good_file_version = uploader.publish_good_files(do_good_files.get_file_hashes(), gitter.get_commit_hash())
+        builder.set_good_file_version(good_file_version)
+
     uploader.start_upload()
     dockerizer.start_dockering()
 

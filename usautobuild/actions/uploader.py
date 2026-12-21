@@ -13,6 +13,7 @@ import boto3
 
 from botocore.config import Config as BotoConfig
 
+from usautobuild.actions.good_file_versions import get_latest_version, get_next_version
 from usautobuild.config import Config
 
 if TYPE_CHECKING:
@@ -29,6 +30,12 @@ GOOD_FILE_TARGET_SUFFIX = {
 
 # Only cache zips for long time
 ZIP_CACHE_CONTROL = "public, max-age=31536000, immutable"
+
+ALLOW_GOOD_FILES_KEY = "GoodFiles/AllowGoodFiles.json"
+
+
+def get_manifest_key(version_number: str) -> str:
+    return f"GoodFiles/{version_number}/manifest.json"
 
 
 class Uploader:
@@ -107,15 +114,35 @@ class Uploader:
             self._upload_file(local_file, key)
 
     # -- good files --------------------------------------------------------
-    def check_good_file_version_folder_exists(self, version_number: str) -> bool:
-        prefix = f"GoodFiles/{version_number}/"
-        log.debug("Checking if R2 prefix %s exists...", prefix)
-        response = self.s3.list_objects_v2(Bucket=self.primary_bucket, Prefix=prefix, MaxKeys=1)
-        return response.get("KeyCount", 0) > 0
+    def publish_good_files(self, file_hashes: "dict[str, dict[str, str]]", commit: str) -> str:
+        latest = get_latest_version(self.read_allowed_good_file_versions())
+        if latest is not None and self.read_good_files_hashes(latest) == file_hashes:
+            log.info("Good files are unchanged, keeping version %s", latest)
+            return latest
 
-    def zip_and_upload_good_files(self, version_number: str) -> None:
-        """Zip each target's GoodFiles build, upload to GoodFiles/<version>/ in R2,
-        then record the version in GoodFiles/AllowGoodFiles.json."""
+        new_version = get_next_version(latest)
+        log.info("Good files changed since %s, publishing version %s from commit %s", latest, new_version, commit)
+        self.zip_and_upload_good_files(new_version, {"commit": commit, "files": file_hashes})
+        return new_version
+
+    def read_allowed_good_file_versions(self) -> "list[str]":
+        try:
+            response = self.s3.get_object(Bucket=self.primary_bucket, Key=ALLOW_GOOD_FILES_KEY)
+        except self.s3.exceptions.NoSuchKey:
+            return []
+        versions: "list[str]" = json.loads(response["Body"].read())
+        return versions
+
+    def read_good_files_hashes(self, version_number: str) -> "Optional[dict[str, dict[str, str]]]":
+        try:
+            response = self.s3.get_object(Bucket=self.primary_bucket, Key=get_manifest_key(version_number))
+        except self.s3.exceptions.NoSuchKey:
+            return None
+        manifest = json.loads(response["Body"].read())
+        file_hashes: "Optional[dict[str, dict[str, str]]]" = manifest.get("files")
+        return file_hashes
+
+    def zip_and_upload_good_files(self, version_number: str, manifest: "dict[str, object]") -> None:
         if self.config.dry_run:
             log.info("Dry run enabled; skipping zip and upload of GoodFiles.")
             return
@@ -133,34 +160,26 @@ class Uploader:
             self._upload_file(zip_file_path, key)
             log.info("Uploaded %s to r2 buckets %s under %s", zip_file_path, self.config.r2_buckets, key)
 
+        self.upload_json(get_manifest_key(version_number), manifest)
         self.update_allow_good_files(version_number)
 
     def update_allow_good_files(self, version_number: str) -> None:
-        key = "GoodFiles/AllowGoodFiles.json"
-
-        try:
-            log.debug("Reading existing AllowGoodFiles.json...")
-            response = self.s3.get_object(Bucket=self.primary_bucket, Key=key)
-            versions = json.loads(response["Body"].read())
-        except self.s3.exceptions.NoSuchKey:
-            log.warning("AllowGoodFiles.json not found. Creating a new one.")
-            versions = []
-        except Exception as e:
-            log.warning("Could not read AllowGoodFiles.json (%s). Creating a new one.", e)
-            versions = []
-
+        versions = self.read_allowed_good_file_versions()
         if version_number not in versions:
             versions.append(version_number)
 
         log.debug("Uploading updated AllowGoodFiles.json...")
+        self.upload_json(ALLOW_GOOD_FILES_KEY, versions)
+        log.debug("AllowGoodFiles.json updated successfully.")
+
+    def upload_json(self, key: str, content: object) -> None:
         self.s3.put_object(
             Bucket=self.primary_bucket,
             Key=key,
-            Body=json.dumps(versions).encode("utf-8"),
+            Body=json.dumps(content).encode("utf-8"),
             ContentType="application/json",
         )
         self._replicate(key)
-        log.debug("AllowGoodFiles.json updated successfully.")
 
     # -- pruning -------------------------------------------------------------
     def prune_old_builds(self) -> None:
